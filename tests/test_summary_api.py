@@ -24,7 +24,7 @@ def _load_app():
 
 def test_summary_is_consistent_sanitized_and_aggregated():
     db, client = _load_app()
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     with Session(db.engine) as session:
         live = db.Miner(name="garage", endpoint="http://bitaxe.local")
         stale = db.Miner(name="shed", endpoint="http://secret-host")

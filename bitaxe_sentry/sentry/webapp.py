@@ -114,13 +114,20 @@ def api_v1_summary(session: Session = Depends(get_session)):
     now = datetime.datetime.now(datetime.timezone.utc)
     miners_out = []
 
-    for miner in session.exec(select(Miner).order_by(Miner.id)).all():
-        latest = session.exec(
-            select(Reading)
-            .where(Reading.miner_id == miner.id)
-            .order_by(Reading.timestamp.desc())
-            .limit(1)
-        ).first()
+    latest_reading_id = (
+        select(Reading.id)
+        .where(Reading.miner_id == Miner.id)
+        .order_by(Reading.timestamp.desc(), Reading.id.desc())
+        .limit(1)
+        .correlate(Miner)
+        .scalar_subquery()
+    )
+    rows = session.exec(
+        select(Miner, Reading)
+        .outerjoin(Reading, Reading.id == latest_reading_id)
+        .order_by(Miner.id)
+    ).all()
+    for miner, latest in rows:
         if latest is None:
             miners_out.append({
                 "id": miner.id, "name": miner.name, "online": False,
