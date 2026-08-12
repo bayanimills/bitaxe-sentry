@@ -55,6 +55,120 @@ static_path = pathlib.Path(__file__).parent / "static"
 static_path.mkdir(exist_ok=True)  # Create directory if it doesn't exist
 app.mount("/static", StaticFiles(directory=str(static_path)), name="static")
 
+
+class MinerSummary(BaseModel):
+    id: int
+    name: str
+    online: bool
+    last_seen: Optional[str] = None
+    hash_rate_ghs: Optional[float] = None
+    temperature_c: Optional[float] = None
+    vr_temperature_c: Optional[float] = None
+    voltage_v: Optional[float] = None
+    fan_rpm: Optional[int] = None
+    fan_percent: Optional[float] = None
+    error_percent: Optional[float] = None
+    pool_latency_ms: Optional[float] = None
+    using_fallback: Optional[bool] = None
+    best_difficulty: Optional[str] = None
+    session_best_difficulty: Optional[str] = None
+
+
+class FleetTotals(BaseModel):
+    configured: int
+    online: int
+    offline: int
+    hash_rate_ghs: float
+
+
+class SentrySummary(BaseModel):
+    generated_at: str
+    stale_after_seconds: int
+    miners: List[MinerSummary]
+    totals: FleetTotals
+
+
+def _iso_utc(value: datetime.datetime) -> str:
+    """Serialize the naive-UTC timestamps used by the current database."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.timezone.utc)
+    return value.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@app.get("/api/v1/summary", tags=["read-only"],
+         response_model=SentrySummary)
+def api_v1_summary(session: Session = Depends(get_session)):
+    """Latest normalized reading for every configured miner plus fleet totals.
+
+    A miner is online when its latest reading is no older than three configured
+    poll intervals. This endpoint is deliberately read-only and contains no
+    notifier credentials or application settings.
+    """
+    settings = load_settings()
+    try:
+        poll_seconds = max(60, int(settings.get(
+            "POLL_INTERVAL_MINUTES", 15)) * 60)
+    except (TypeError, ValueError):
+        poll_seconds = 15 * 60
+    stale_after_seconds = poll_seconds * 3
+    now = datetime.datetime.now(datetime.timezone.utc)
+    miners_out = []
+
+    for miner in session.exec(select(Miner).order_by(Miner.id)).all():
+        latest = session.exec(
+            select(Reading)
+            .where(Reading.miner_id == miner.id)
+            .order_by(Reading.timestamp.desc())
+            .limit(1)
+        ).first()
+        if latest is None:
+            miners_out.append({
+                "id": miner.id, "name": miner.name, "online": False,
+                "last_seen": None, "hash_rate_ghs": None,
+                "temperature_c": None, "vr_temperature_c": None,
+                "voltage_v": None, "fan_rpm": None, "fan_percent": None,
+                "error_percent": None, "pool_latency_ms": None,
+                "using_fallback": None, "best_difficulty": None,
+                "session_best_difficulty": None,
+            })
+            continue
+
+        timestamp = latest.timestamp
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=datetime.timezone.utc)
+        age_seconds = max(0, (now - timestamp).total_seconds())
+        miners_out.append({
+            "id": miner.id,
+            "name": miner.name,
+            "online": age_seconds <= stale_after_seconds,
+            "last_seen": _iso_utc(timestamp),
+            "hash_rate_ghs": latest.hash_rate,
+            "temperature_c": latest.temperature,
+            "vr_temperature_c": latest.vr_temp,
+            "voltage_v": latest.voltage,
+            "fan_rpm": latest.fan_rpm,
+            "fan_percent": latest.fan_pct,
+            "error_percent": latest.error_percentage,
+            "pool_latency_ms": latest.response_time,
+            "using_fallback": latest.using_fallback,
+            "best_difficulty": latest.best_diff,
+            "session_best_difficulty": latest.best_session_diff,
+        })
+
+    online = [m for m in miners_out if m["online"]]
+    return {
+        "generated_at": _iso_utc(now),
+        "stale_after_seconds": stale_after_seconds,
+        "miners": miners_out,
+        "totals": {
+            "configured": len(miners_out),
+            "online": len(online),
+            "offline": len(miners_out) - len(online),
+            "hash_rate_ghs": sum(float(m.get("hash_rate_ghs") or 0)
+                                 for m in online),
+        },
+    }
+
 # Favicon routes
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
@@ -543,4 +657,4 @@ def get_notification_status(miner_id: int):
         }
     except Exception as e:
         logger.exception("Error getting notification status")
-        return {"success": False, "error": str(e)} 
+        return {"success": False, "error": str(e)}
